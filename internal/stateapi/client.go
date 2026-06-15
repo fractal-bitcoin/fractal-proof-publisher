@@ -86,15 +86,26 @@ func New(baseURL, auth string, timeout time.Duration, provider string) *Client {
 
 func IsRetryableHeightUnavailable(err error) bool {
 	var statusErr *StatusError
-	if !errors.As(err, &statusErr) {
-		return false
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusNotFound, http.StatusAccepted, http.StatusNoContent, http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests:
+			return true
+		}
+		return statusErr.StatusCode >= 500
 	}
 
-	switch statusErr.StatusCode {
-	case http.StatusNotFound, http.StatusAccepted, http.StatusNoContent, http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests:
-		return true
-	}
-	return statusErr.StatusCode >= 500
+	var stateHashMismatchErr *BlockHashMismatchError
+	return errors.As(err, &stateHashMismatchErr)
+}
+
+type BlockHashMismatchError struct {
+	Height         uint64
+	StateBlockHash string
+	RPCBlockHash   string
+}
+
+func (e *BlockHashMismatchError) Error() string {
+	return fmt.Sprintf("state api returned block hash %s but rpc returned %s at height %d", e.StateBlockHash, e.RPCBlockHash, e.Height)
 }
 
 func (c *Client) GetHeightState(ctx context.Context, height uint64) (HeightState, error) {

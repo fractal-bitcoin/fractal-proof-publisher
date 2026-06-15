@@ -85,7 +85,7 @@ func TestBuildAndSign(t *testing.T) {
 		KeyMaterial: keyMaterial,
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1")
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatalf("BuildProveMessage() error = %v", err)
 	}
@@ -361,7 +361,7 @@ func TestBuildAndSignSkipsDustSizedUTXOSelection(t *testing.T) {
 		KeyMaterial: keyMaterial,
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1")
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatalf("BuildProveMessage() error = %v", err)
 	}
@@ -482,7 +482,7 @@ func TestBuildAndSignUsesFixedFeeRateWithoutFeeAPI(t *testing.T) {
 		KeyMaterial: keyMaterial,
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1")
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatalf("BuildProveMessage() error = %v", err)
 	}
@@ -496,8 +496,8 @@ func TestBuildAndSignUsesFixedFeeRateWithoutFeeAPI(t *testing.T) {
 	}
 }
 
-func TestBuildProveMessageFallsBackToRPCBlockHashWhenStateAPIOmitsIt(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "prove-fallback.db")
+func TestBuildProveMessageRetriesWhenStateAPIBlockHashMismatchesRPC(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prove-state-hash-mismatch.db")
 	s, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
@@ -507,42 +507,32 @@ func TestBuildProveMessageFallsBackToRPCBlockHashWhenStateAPIOmitsIt(t *testing.
 	ctx := context.Background()
 	const (
 		height        = uint64(100)
-		blockHashHex  = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 		stateHashHex  = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
 		expectedTxRef = "100:1"
 	)
 
 	stateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"detail":[{"height":100,"blockHash":"","stateHash":"` + stateHashHex + `"}]}}`))
+		_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"detail":[{"height":100,"blockHash":"old-block","stateHash":"` + stateHashHex + `"}]}}`))
 	}))
 	defer stateServer.Close()
 
-	rpcServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"result":"` + blockHashHex + `","error":null}`))
-	}))
-	defer rpcServer.Close()
-
 	engine := Engine{
 		Store:    s,
-		RPC:      bitcoinrpc.New(rpcServer.URL, "", ""),
 		StateAPI: stateapi.New(stateServer.URL, "", time.Second, "query-fip101"),
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, height, expectedTxRef)
-	if err != nil {
-		t.Fatalf("BuildProveMessage() error = %v", err)
+	messageID, payload, err := engine.BuildProveMessage(ctx, height, expectedTxRef, "new-block")
+	if err == nil {
+		t.Fatal("expected BuildProveMessage to retry on state/rpc block hash mismatch")
 	}
-	if messageID == 0 {
-		t.Fatal("message id is empty")
+	if !stateapi.IsRetryableHeightUnavailable(err) {
+		t.Fatalf("expected retryable state error, got %v", err)
 	}
-
-	wantHash, err := protocol.ComputeProveHash(expectedTxRef, blockHashHex, stateHashHex)
-	if err != nil {
-		t.Fatalf("ComputeProveHash() error = %v", err)
+	if messageID != 0 {
+		t.Fatalf("message id = %d, want 0", messageID)
 	}
-	wantPayload := "fip101,1,submit_proof,100:1,100," + wantHash
-	if payload != wantPayload {
-		t.Fatalf("payload = %q, want %q", payload, wantPayload)
+	if payload != "" {
+		t.Fatalf("payload = %q, want empty", payload)
 	}
 }
 
@@ -565,7 +555,7 @@ func TestBuildProveMessageRejectsEmptyStateHash(t *testing.T) {
 		StateAPI: stateapi.New(stateServer.URL, "", time.Second, "query-fip101"),
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1")
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err == nil {
 		t.Fatal("expected BuildProveMessage to reject empty state hash")
 	}
@@ -638,7 +628,7 @@ func TestBuildAndSignUsesUnisatOpenAPIUTXOs(t *testing.T) {
 		KeyMaterial: keyMaterial,
 	}
 
-	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1")
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 	if err != nil {
 		t.Fatalf("BuildProveMessage() error = %v", err)
 	}

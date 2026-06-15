@@ -107,6 +107,7 @@ func TestIsRetryableHeightUnavailable(t *testing.T) {
 		&StatusError{StatusCode: http.StatusAccepted, URL: "http://example.test/1"},
 		&StatusError{StatusCode: http.StatusTooManyRequests, URL: "http://example.test/1"},
 		&StatusError{StatusCode: http.StatusBadGateway, URL: "http://example.test/1"},
+		&BlockHashMismatchError{Height: 100, StateBlockHash: "old", RPCBlockHash: "new"},
 	}
 	for _, err := range retryable {
 		if !IsRetryableHeightUnavailable(err) {

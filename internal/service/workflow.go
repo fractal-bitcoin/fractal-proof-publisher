@@ -32,9 +32,9 @@ func (e *Engine) RunRegister(ctx context.Context, indexRatioBP uint16, rewardAdd
 	return message.TxID, nil
 }
 
-func (e *Engine) RunProve(ctx context.Context, height uint64, indexerID string) (string, error) {
+func (e *Engine) RunProve(ctx context.Context, height uint64, indexerID string, rpcHash string) (string, error) {
 	e.Logf("prove_run start height=%d indexer_id=%s", height, indexerID)
-	messageID, err := e.CreateProveSubmission(ctx, height, indexerID)
+	messageID, err := e.CreateProveSubmission(ctx, height, indexerID, rpcHash)
 	if err != nil {
 		return "", err
 	}
@@ -61,7 +61,7 @@ func (e *Engine) CreateRegisterSubmissionFromHeight(ctx context.Context, data mo
 	return messageID, err
 }
 
-func (e *Engine) CreateProveSubmission(ctx context.Context, height uint64, indexerID string) (int64, error) {
-	messageID, _, err := e.BuildProveMessage(ctx, height, indexerID)
+func (e *Engine) CreateProveSubmission(ctx context.Context, height uint64, indexerID string, rpcHash string) (int64, error) {
+	messageID, _, err := e.BuildProveMessage(ctx, height, indexerID, rpcHash)
 	return messageID, err
 }

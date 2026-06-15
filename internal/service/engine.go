@@ -219,7 +219,7 @@ func (e *Engine) ScanOnce(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, err := e.CreateProveSubmission(ctx, height, indexerID); err != nil {
+		if _, err := e.CreateProveSubmission(ctx, height, indexerID, blockHash); err != nil {
 			if stateapi.IsRetryableHeightUnavailable(err) {
 				e.Logf("scan_paused height=%d reason=state_api_not_ready err=%v", height, err)
 				return nil

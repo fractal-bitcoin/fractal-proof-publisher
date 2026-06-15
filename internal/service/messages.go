@@ -35,7 +35,7 @@ func (e *Engine) BuildRegisterMessageFromHeight(ctx context.Context, data model.
 	return messageID, string(payload), nil
 }
 
-func (e *Engine) BuildProveMessage(ctx context.Context, height uint64, indexerID string) (int64, string, error) {
+func (e *Engine) BuildProveMessage(ctx context.Context, height uint64, indexerID string, rpcHash string) (int64, string, error) {
 	state, err := e.StateAPI.GetHeightState(ctx, height)
 	if err != nil {
 		return 0, "", err
@@ -47,16 +47,16 @@ func (e *Engine) BuildProveMessage(ctx context.Context, height uint64, indexerID
 			Body:       "state hash is empty",
 		}
 	}
-	if strings.TrimSpace(state.BlockHash) == "" {
-		if e.RPC == nil {
-			return 0, "", fmt.Errorf("state api returned empty block hash for height %d and rpc client is not configured", height)
-		}
-		state.BlockHash, err = e.RPC.GetBlockHash(ctx, height)
-		if err != nil {
-			return 0, "", fmt.Errorf("fallback get block hash at %d: %w", height, err)
+	stateBlockHash := strings.TrimSpace(state.BlockHash)
+	rpcBlockHash := strings.TrimSpace(rpcHash)
+	if stateBlockHash != rpcBlockHash {
+		return 0, "", &stateapi.BlockHashMismatchError{
+			Height:         height,
+			StateBlockHash: stateBlockHash,
+			RPCBlockHash:   rpcBlockHash,
 		}
 	}
-	proveHash, err := protocol.ComputeProveHash(indexerID, state.BlockHash, state.StateHash)
+	proveHash, err := protocol.ComputeProveHash(indexerID, stateBlockHash, state.StateHash)
 	if err != nil {
 		return 0, "", err
 	}
