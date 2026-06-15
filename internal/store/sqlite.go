@@ -179,7 +179,7 @@ func (s *Store) SetChainState(ctx context.Context, key, value string) error {
 func (s *Store) ListAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT txid, vout, amount_sat, address, script_pub_key, address_type, status, source, spent_by_txid, confirm_height
-		FROM utxos WHERE status = ? ORDER BY amount_sat ASC, txid ASC, vout ASC
+		FROM utxos WHERE status = ? ORDER BY amount_sat DESC, txid ASC, vout ASC
 	`, model.UTXOStatusAvailable)
 	if err != nil {
 		return nil, fmt.Errorf("query available utxos: %w", err)
