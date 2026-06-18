@@ -13,6 +13,7 @@ import (
 	"fractal-proof-publisher/internal/feeapi"
 	"fractal-proof-publisher/internal/keys"
 	"fractal-proof-publisher/internal/model"
+	"fractal-proof-publisher/internal/protocol"
 	"fractal-proof-publisher/internal/stateapi"
 	"fractal-proof-publisher/internal/store"
 )
@@ -136,6 +137,50 @@ func (e *Engine) initialScanStart(ctx context.Context, tip uint64, lastScannedTe
 	return tip, nil
 }
 
+func (e *Engine) proveHashChangedAfterBlockHashChange(ctx context.Context, height uint64, blockHash string) (bool, error) {
+	message, err := e.Store.GetLatestMessageByHeightAndType(ctx, height, model.MessageTypeProve)
+	if err != nil {
+		return false, err
+	}
+	if message.ID == 0 {
+		return true, nil
+	}
+	parts := strings.Split(strings.TrimSpace(message.PayloadText), ",")
+	if len(parts) < 6 || parts[2] != protocol.OpProve {
+		return true, nil
+	}
+	oldIndexerID := strings.TrimSpace(parts[3])
+	oldProveHash := strings.TrimSpace(parts[5])
+	if oldIndexerID == "" || oldProveHash == "" {
+		return true, nil
+	}
+	state, err := e.StateAPI.GetHeightState(ctx, height)
+	if err != nil {
+		return false, err
+	}
+	stateHash := strings.TrimSpace(state.StateHash)
+	if stateHash == "" {
+		return false, &stateapi.StatusError{
+			StatusCode: http.StatusNotFound,
+			URL:        fmt.Sprintf("height:%d", height),
+			Body:       "state hash is empty",
+		}
+	}
+	stateBlockHash := strings.TrimSpace(state.BlockHash)
+	if stateBlockHash != "" && stateBlockHash != strings.TrimSpace(blockHash) {
+		return false, &stateapi.BlockHashMismatchError{
+			Height:         height,
+			StateBlockHash: stateBlockHash,
+			RPCBlockHash:   strings.TrimSpace(blockHash),
+		}
+	}
+	newProveHash, err := protocol.ComputeProveHash(oldIndexerID, blockHash, stateHash)
+	if err != nil {
+		return false, err
+	}
+	return !strings.EqualFold(oldProveHash, newProveHash), nil
+}
+
 func (e *Engine) ScanOnce(ctx context.Context) error {
 	tip, err := e.RPC.GetBlockCount(ctx)
 	if err != nil {
@@ -172,19 +217,33 @@ func (e *Engine) ScanOnce(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		reorgDetected := previous.BlockHash != "" && previous.BlockHash != blockHash
-		if reorgDetected {
-			e.Logf("reorg_detected height=%d previous_hash=%s new_hash=%s", height, previous.BlockHash, blockHash)
-			if err := e.Store.MarkBlockOrphaned(ctx, height); err != nil {
-				return err
-			}
-		}
+
 		header, err := e.RPC.GetBlockHeader(ctx, blockHash)
 		if err != nil {
 			return fmt.Errorf("get block header at %d: %w", height, err)
 		}
 
 		eligible := header.Version == e.Config.Scan.TargetBlockVersion
+
+		reorgDetected := previous.BlockHash != blockHash
+		if !reorgDetected && eligible {
+			reorgDetected, err = e.proveHashChangedAfterBlockHashChange(ctx, height, blockHash)
+			if err != nil {
+				if stateapi.IsRetryableHeightUnavailable(err) {
+					e.Logf("scan_paused height=%d reason=state_api_not_ready err=%v", height, err)
+					return nil
+				}
+				return err
+			}
+		}
+
+		if reorgDetected {
+			e.Logf("reorg_detected height=%d previous_hash=%s new_hash=%s", height, previous.BlockHash, blockHash)
+			if err := e.Store.MarkBlockOrphaned(ctx, height); err != nil {
+				return err
+			}
+		}
+
 		status := model.BlockStatusSkipped
 		if eligible && uint64(header.Confirmations) < e.Config.Scan.RequiredConfirmations {
 			status = model.BlockStatusWaitingConfirm
