@@ -48,6 +48,20 @@ func mustBroadcastTxID(signedHex string) string {
 	return txid
 }
 
+func firstSpendableOutputIndex(signedHex string) (string, uint32, bool, error) {
+	tx, txid, err := parseSignedTx(signedHex)
+	if err != nil {
+		return "", 0, false, err
+	}
+	for idx, out := range tx.TxOut {
+		if len(out.PkScript) > 0 && out.PkScript[0] == 0x6a {
+			continue
+		}
+		return txid, uint32(idx), true, nil
+	}
+	return txid, 0, false, nil
+}
+
 func buildBroadcastChangeUTXO(signedHex, changeAddress, network string) (*model.UTXO, error) {
 	if signedHex == "" || changeAddress == "" {
 		return nil, nil

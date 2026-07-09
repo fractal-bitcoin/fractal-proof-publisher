@@ -12,6 +12,7 @@ import (
 
 const progressRetryDelay = 3 * time.Second
 const progressRetryThreshold = 5
+const suspectUTXOInvalidAfter = 30 * time.Minute
 const txInputsMissingOrSpentError = "bad-txns-inputs-missingorspent"
 const txOutputsAlreadyInUTXOSetError = "transaction outputs already in utxo set"
 
@@ -51,7 +52,52 @@ func (e *Engine) ConfirmOnce(ctx context.Context) error {
 	return e.ProgressOnce(ctx)
 }
 
+func (e *Engine) RefreshSuspectUTXOs(ctx context.Context) error {
+	if e.RPC == nil {
+		return nil
+	}
+	suspects, err := e.Store.ListSuspectUTXOs(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, utxo := range suspects {
+		txOut, err := e.RPC.GetTxOut(ctx, utxo.TxID, utxo.Vout, true)
+		if err != nil {
+			e.Logf("suspect_utxo_check_failed txid=%s vout=%d err=%v", utxo.TxID, utxo.Vout, err)
+			continue
+		}
+		if txOut != nil {
+			confirmations := txOut.Confirmations
+			if confirmations < 0 {
+				confirmations = 0
+			}
+			if err := e.Store.MarkUTXOAvailable(ctx, utxo.TxID, utxo.Vout, uint64(confirmations)); err != nil {
+				return err
+			}
+			e.Logf("suspect_utxo_available txid=%s vout=%d confirmations=%d", utxo.TxID, utxo.Vout, txOut.Confirmations)
+			continue
+		}
+		updatedAt, parseErr := time.Parse(time.RFC3339, utxo.UpdatedAt)
+		if parseErr != nil {
+			e.Logf("suspect_utxo_updated_at_parse_failed txid=%s vout=%d updated_at=%q err=%v", utxo.TxID, utxo.Vout, utxo.UpdatedAt, parseErr)
+			continue
+		}
+		if now.Sub(updatedAt) > suspectUTXOInvalidAfter {
+			if err := e.Store.MarkUTXOInvalid(ctx, utxo.TxID, utxo.Vout); err != nil {
+				return err
+			}
+			e.Logf("suspect_utxo_invalid txid=%s vout=%d age=%s", utxo.TxID, utxo.Vout, now.Sub(updatedAt).Round(time.Second))
+		}
+	}
+	return nil
+}
+
 func (e *Engine) ProgressOnce(ctx context.Context) error {
+	if err := e.RefreshSuspectUTXOs(ctx); err != nil {
+		return err
+	}
+
 	if !e.ProgressRetryAt.IsZero() {
 		now := time.Now()
 		if now.Before(e.ProgressRetryAt) {
@@ -112,6 +158,9 @@ func (e *Engine) ProgressOnce(ctx context.Context) error {
 				if err != nil {
 					e.LogMessagef(message, "commit_broadcast_failed err=%v", err)
 					if isTxInputsMissingOrSpent(err) {
+						if err := e.Store.MarkReservedUTXOsSuspect(ctx, message.ID); err != nil {
+							return err
+						}
 						rebuilt, rebuildErr := e.Store.ResetMessageToBuilding(ctx, message.ID)
 						if rebuildErr != nil {
 							return rebuildErr
@@ -125,10 +174,14 @@ func (e *Engine) ProgressOnce(ctx context.Context) error {
 							message.RevealRawTxHex = ""
 							message.RevealBroadcastAt = ""
 							message.RevealConfirmHeight = 0
-							e.LogMessagef(message, "commit_broadcast_rebuild_to_building reason=%s", txInputsMissingOrSpentError)
+							e.LogMessagef(message, "commit_broadcast_rebuild_to_building reason=%s utxo_status=%s", txInputsMissingOrSpentError, model.UTXOStatusSuspect)
 						}
 					}
 					e.markProgressFailure()
+					advanced = false
+					break
+				}
+				if strings.TrimSpace(txid) == "" {
 					advanced = false
 					break
 				}
@@ -209,6 +262,10 @@ func (e *Engine) ProgressOnce(ctx context.Context) error {
 						}
 					}
 					e.markProgressFailure()
+					advanced = false
+					break
+				}
+				if strings.TrimSpace(txid) == "" {
 					advanced = false
 					break
 				}

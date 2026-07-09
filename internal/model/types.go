@@ -36,6 +36,7 @@ const (
 	UTXOStatusReserved       UTXOStatus = "reserved"
 	UTXOStatusSpentPending   UTXOStatus = "spent_pending"
 	UTXOStatusSpentConfirmed UTXOStatus = "spent_confirmed"
+	UTXOStatusSuspect        UTXOStatus = "suspect"
 	UTXOStatusInvalid        UTXOStatus = "invalid"
 )
 
