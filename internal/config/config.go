@@ -85,12 +85,13 @@ type DatabaseConfig struct {
 }
 
 type RuntimeConfig struct {
-	DryRun           bool   `json:"dry_run"`
-	DisableBroadcast bool   `json:"disable_broadcast"`
-	HealthAddr       string `json:"health_addr"`
-	Mode             string `json:"mode"`
-	UnisatOpenAPIURL string `json:"unisat_open_api_url"`
-	UnisatOpenAPIKey string `json:"unisat_open_api_key"`
+	DryRun                 bool   `json:"dry_run"`
+	DisableBroadcast       bool   `json:"disable_broadcast"`
+	HealthAddr             string `json:"health_addr"`
+	Mode                   string `json:"mode"`
+	UnisatOpenAPIURL       string `json:"unisat_open_api_url"`
+	UnisatOpenAPIKey       string `json:"unisat_open_api_key"`
+	LocalUTXOOpenAPIRefill bool   `json:"local_utxo_open_api_refill"`
 }
 
 func Load() (Config, error) {
@@ -131,8 +132,8 @@ func (c Config) Validate() error {
 	if c.Signing.PrivateKeyWIF == "" && c.Signing.PrivateKeyHex == "" {
 		return errors.New("one of signing.private_key_wif or signing.private_key_hex is required")
 	}
-	if mode != "unisat_open_api" && len(c.Signing.InitialUTXOs) == 0 {
-		return errors.New("signing.initial_utxos is required")
+	if mode != "unisat_open_api" && len(c.Signing.InitialUTXOs) == 0 && !c.Runtime.LocalUTXOOpenAPIRefill {
+		return errors.New("signing.initial_utxos is required when runtime.local_utxo_open_api_refill is false")
 	}
 	if c.StateAPI.BaseURL == "" {
 		return errors.New("state_api.base_url is required")
@@ -146,12 +147,16 @@ func (c Config) Validate() error {
 	if c.Scan.RequiredConfirmations == 0 {
 		return errors.New("scan.required_confirmations must be greater than 0")
 	}
-	if mode == "unisat_open_api" {
+	if mode == "unisat_open_api" || c.Runtime.LocalUTXOOpenAPIRefill {
+		reason := "runtime.mode is unisat_open_api"
+		if c.Runtime.LocalUTXOOpenAPIRefill {
+			reason = "runtime.local_utxo_open_api_refill is true"
+		}
 		if strings.TrimSpace(c.Runtime.UnisatOpenAPIURL) == "" {
-			return errors.New("runtime.unisat_open_api_url is required when runtime.mode is unisat_open_api")
+			return fmt.Errorf("runtime.unisat_open_api_url is required when %s", reason)
 		}
 		if strings.TrimSpace(c.Runtime.UnisatOpenAPIKey) == "" {
-			return errors.New("runtime.unisat_open_api_key is required when runtime.mode is unisat_open_api")
+			return fmt.Errorf("runtime.unisat_open_api_key is required when %s", reason)
 		}
 	}
 	return nil

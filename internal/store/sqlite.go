@@ -138,18 +138,42 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) SeedInitialUTXOs(ctx context.Context, utxos []config.InitialUTXO) error {
-	now := time.Now().UTC().Format(time.RFC3339)
 	for _, utxo := range utxos {
-		_, err := s.DB.ExecContext(ctx, `
-			INSERT INTO utxos (
-				txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
-				confirm_height, last_seen_height, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-			ON CONFLICT(txid, vout) DO NOTHING
-		`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, model.UTXOStatusAvailable, model.UTXOSourceConfig, now, now)
-		if err != nil {
+		if err := s.InsertAvailableUTXO(ctx, model.UTXO{
+			TxID:         utxo.TxID,
+			Vout:         utxo.Vout,
+			AmountSat:    utxo.AmountSat,
+			Address:      utxo.Address,
+			ScriptPubKey: utxo.ScriptPubKey,
+			AddressType:  utxo.AddressType,
+			Status:       model.UTXOStatusAvailable,
+			Source:       model.UTXOSourceConfig,
+		}); err != nil {
 			return fmt.Errorf("seed utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
 		}
+	}
+	return nil
+}
+
+func (s *Store) InsertAvailableUTXO(ctx context.Context, utxo model.UTXO) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := utxo.Status
+	if status == "" {
+		status = model.UTXOStatusAvailable
+	}
+	source := utxo.Source
+	if source == "" {
+		source = model.UTXOSourceConfig
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO utxos (
+			txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
+			confirm_height, last_seen_height, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(txid, vout) DO NOTHING
+	`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, status, source, utxo.ConfirmHeight, now, now)
+	if err != nil {
+		return fmt.Errorf("insert available utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
 	}
 	return nil
 }

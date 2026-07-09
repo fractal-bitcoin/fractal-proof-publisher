@@ -109,7 +109,7 @@ func RunMode(ctx context.Context, cfg config.Config, mode string) error {
 		feeClient = feeapi.New(cfg.FeeAPI.BaseURL, cfg.FeeAPI.Timeout)
 	}
 	var unisatOpenAPI *service.UnisatOpenAPIClient
-	if strings.EqualFold(strings.TrimSpace(cfg.Runtime.Mode), "unisat_open_api") {
+	if strings.EqualFold(strings.TrimSpace(cfg.Runtime.Mode), "unisat_open_api") || cfg.Runtime.LocalUTXOOpenAPIRefill {
 		unisatOpenAPI = service.NewUnisatOpenAPIClient(cfg.Runtime.UnisatOpenAPIURL, cfg.Runtime.UnisatOpenAPIKey, cfg.StateAPI.Timeout)
 	}
 

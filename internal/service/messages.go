@@ -266,7 +266,14 @@ func (e *Engine) insertBroadcastChangeUTXO(ctx context.Context, messageID int64,
 
 func (e *Engine) listAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	if !e.isUnisatOpenAPIMode() {
-		return e.Store.ListAvailableUTXOs(ctx)
+		utxos, err := e.Store.ListAvailableUTXOs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(utxos) > 0 || !e.Config.Runtime.LocalUTXOOpenAPIRefill {
+			return utxos, nil
+		}
+		return e.refillLocalUTXOFromOpenAPI(ctx)
 	}
 	if e.UnisatOpenAPI == nil {
 		return nil, fmt.Errorf("unisat open api client is not configured")
@@ -277,6 +284,28 @@ func (e *Engine) listAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	}
 	e.pruneUsedOpenAPIUTXOs(utxos)
 	return e.filterUsedOpenAPIUTXOs(utxos), nil
+}
+
+func (e *Engine) refillLocalUTXOFromOpenAPI(ctx context.Context) ([]model.UTXO, error) {
+	if e.UnisatOpenAPI == nil {
+		return nil, fmt.Errorf("unisat open api client is not configured")
+	}
+	utxos, err := e.UnisatOpenAPI.AvailableUTXOs(ctx, e.Config.Signing.ChangeAddress)
+	if err != nil {
+		return nil, err
+	}
+	utxos = filterSpendableUTXOs(utxos)
+	if len(utxos) == 0 {
+		return nil, nil
+	}
+	utxo := utxos[0]
+	utxo.Status = model.UTXOStatusAvailable
+	utxo.Source = model.UTXOSourceConfig
+	if err := e.Store.InsertAvailableUTXO(ctx, utxo); err != nil {
+		return nil, err
+	}
+	e.Logf("local_utxo_open_api_refill txid=%s vout=%d amount_sat=%d", utxo.TxID, utxo.Vout, utxo.AmountSat)
+	return e.Store.ListAvailableUTXOs(ctx)
 }
 
 func (e *Engine) filterUsedOpenAPIUTXOs(utxos []model.UTXO) []model.UTXO {

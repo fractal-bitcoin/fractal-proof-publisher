@@ -649,6 +649,78 @@ func TestBuildAndSignUsesUnisatOpenAPIUTXOs(t *testing.T) {
 	}
 }
 
+func TestListAvailableUTXOsRefillsLocalLedgerFromOpenAPI(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "local-refill.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer s.DB.Close()
+
+	ctx := context.Background()
+	keyMaterial, err := keys.Load("", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	changeAddress, err := keyMaterial.Address(&chaincfg.MainNetParams, "p2wpkh")
+	if err != nil {
+		t.Fatalf("Address() error = %v", err)
+	}
+	changeScript, err := keyMaterial.P2WPKHScript(&chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatalf("P2WPKHScript() error = %v", err)
+	}
+
+	var requestCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
+			t.Fatalf("authorization = %q, want %q", got, "Bearer test-key")
+		}
+		_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"utxo":[{"txid":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff","vout":2,"satoshi":5000,"scriptType":"0014","scriptPk":"` + hex.EncodeToString(changeScript) + `","codeType":5,"address":"` + changeAddress + `","isSpent":false,"isSpending":false}]}}`))
+	}))
+	defer server.Close()
+
+	engine := Engine{
+		Store:         s,
+		UnisatOpenAPI: NewUnisatOpenAPIClient(server.URL, "test-key", time.Second),
+		Config: config.Config{
+			Signing: config.SigningConfig{ChangeAddress: changeAddress},
+			Runtime: config.RuntimeConfig{LocalUTXOOpenAPIRefill: true},
+		},
+	}
+
+	utxos, err := engine.listAvailableUTXOs(ctx)
+	if err != nil {
+		t.Fatalf("listAvailableUTXOs() error = %v", err)
+	}
+	if len(utxos) != 1 {
+		t.Fatalf("utxo count = %d, want 1", len(utxos))
+	}
+	if requestCount != 1 {
+		t.Fatalf("request count = %d, want 1", requestCount)
+	}
+
+	persisted, err := s.ListAvailableUTXOs(ctx)
+	if err != nil {
+		t.Fatalf("ListAvailableUTXOs() error = %v", err)
+	}
+	if len(persisted) != 1 || persisted[0].TxID != utxos[0].TxID || persisted[0].Vout != utxos[0].Vout {
+		t.Fatalf("persisted utxo = %+v, want %+v", persisted, utxos[0])
+	}
+
+	utxos, err = engine.listAvailableUTXOs(ctx)
+	if err != nil {
+		t.Fatalf("second listAvailableUTXOs() error = %v", err)
+	}
+	if len(utxos) != 1 {
+		t.Fatalf("second utxo count = %d, want 1", len(utxos))
+	}
+	if requestCount != 1 {
+		t.Fatalf("second request count = %d, want 1", requestCount)
+	}
+}
+
 func TestBroadcastSignedUsesUnisatLocalPushTx(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "unisat-push.db")
 	s, err := store.Open(dbPath)
