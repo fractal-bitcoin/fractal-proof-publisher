@@ -178,6 +178,42 @@ func (s *Store) InsertAvailableUTXO(ctx context.Context, utxo model.UTXO) error 
 	return nil
 }
 
+func (s *Store) UpsertAvailableUTXO(ctx context.Context, utxo model.UTXO) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := utxo.Status
+	if status == "" {
+		status = model.UTXOStatusAvailable
+	}
+	source := utxo.Source
+	if source == "" {
+		source = model.UTXOSourceConfig
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO utxos (
+			txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
+			confirm_height, last_seen_height, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(txid, vout) DO UPDATE SET
+			amount_sat = excluded.amount_sat,
+			address = excluded.address,
+			script_pub_key = excluded.script_pub_key,
+			address_type = excluded.address_type,
+			status = excluded.status,
+			source = excluded.source,
+			reserved_by_message_id = NULL,
+			reserved_at = NULL,
+			spent_by_txid = NULL,
+			confirm_height = excluded.confirm_height,
+			last_seen_height = excluded.last_seen_height,
+			updated_at = excluded.updated_at
+		WHERE utxos.status <> ?
+	`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, status, source, utxo.ConfirmHeight, now, now, model.UTXOStatusReserved)
+	if err != nil {
+		return fmt.Errorf("upsert available utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
+	}
+	return nil
+}
+
 func (s *Store) GetChainState(ctx context.Context, key string) (string, error) {
 	var value string
 	if err := s.DB.QueryRowContext(ctx, `SELECT value FROM chain_state WHERE key = ?`, key).Scan(&value); err != nil {

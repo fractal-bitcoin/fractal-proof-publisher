@@ -301,7 +301,7 @@ func (e *Engine) refillLocalUTXOFromOpenAPI(ctx context.Context) ([]model.UTXO, 
 	utxo := utxos[0]
 	utxo.Status = model.UTXOStatusAvailable
 	utxo.Source = model.UTXOSourceConfig
-	if err := e.Store.InsertAvailableUTXO(ctx, utxo); err != nil {
+	if err := e.Store.UpsertAvailableUTXO(ctx, utxo); err != nil {
 		return nil, err
 	}
 	e.Logf("local_utxo_open_api_refill txid=%s vout=%d amount_sat=%d", utxo.TxID, utxo.Vout, utxo.AmountSat)
