@@ -125,6 +125,21 @@ func (e *Engine) BuildAndSign(ctx context.Context, messageID int64, payload stri
 	} else {
 		funding, err = txbuilder.PlanFunding(available, feeRate, minimumCommitOutputValue+revealFeeValue, sendChangeMinValue)
 	}
+	if err != nil && e.shouldRefillLocalUTXOOnFundingError(err) {
+		refilled, refillErr := e.refillLocalUTXOFromOpenAPI(ctx)
+		if refillErr != nil {
+			return "", refillErr
+		}
+		available = filterSpendableUTXOs(refilled)
+		if len(available) == 0 {
+			return "", err
+		}
+		if len(revealOpReturn) > 0 {
+			funding, err = txbuilder.PlanFundingWithoutCommitChange(available, feeRate, minimumCommitOutputValue+revealFeeValue)
+		} else {
+			funding, err = txbuilder.PlanFunding(available, feeRate, minimumCommitOutputValue+revealFeeValue, sendChangeMinValue)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -284,6 +299,13 @@ func (e *Engine) listAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	}
 	e.pruneUsedOpenAPIUTXOs(utxos)
 	return e.filterUsedOpenAPIUTXOs(utxos), nil
+}
+
+func (e *Engine) shouldRefillLocalUTXOOnFundingError(err error) bool {
+	if err == nil || e.isUnisatOpenAPIMode() || !e.Config.Runtime.LocalUTXOOpenAPIRefill {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "insufficient funds")
 }
 
 func (e *Engine) refillLocalUTXOFromOpenAPI(ctx context.Context) ([]model.UTXO, error) {

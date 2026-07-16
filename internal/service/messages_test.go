@@ -721,6 +721,89 @@ func TestListAvailableUTXOsRefillsLocalLedgerFromOpenAPI(t *testing.T) {
 	}
 }
 
+func TestBuildAndSignRefillsLocalLedgerWhenFundsInsufficient(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "local-refill-insufficient.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer s.DB.Close()
+
+	ctx := context.Background()
+	keyMaterial, err := keys.Load("", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	changeAddress, err := keyMaterial.Address(&chaincfg.MainNetParams, "p2wpkh")
+	if err != nil {
+		t.Fatalf("Address() error = %v", err)
+	}
+	changeScript, err := keyMaterial.P2WPKHScript(&chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatalf("P2WPKHScript() error = %v", err)
+	}
+
+	if err := s.SeedInitialUTXOs(ctx, []config.InitialUTXO{{
+		TxID:         "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
+		Vout:         0,
+		AmountSat:    600,
+		Address:      changeAddress,
+		ScriptPubKey: hex.EncodeToString(changeScript),
+		AddressType:  "p2wpkh",
+	}}); err != nil {
+		t.Fatalf("SeedInitialUTXOs() error = %v", err)
+	}
+
+	stateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"blockhash":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff","statehash":"ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"}`))
+	}))
+	defer stateServer.Close()
+
+	var requestCount int
+	unisatServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"utxo":[{"txid":"22223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111","vout":1,"satoshi":5000,"scriptType":"0014","scriptPk":"` + hex.EncodeToString(changeScript) + `","codeType":5,"address":"` + changeAddress + `","isSpent":false,"isSpending":false}]}}`))
+	}))
+	defer unisatServer.Close()
+
+	engine := Engine{
+		Store:         s,
+		StateAPI:      stateapi.New(stateServer.URL, "", time.Second, ""),
+		UnisatOpenAPI: NewUnisatOpenAPIClient(unisatServer.URL, "test-key", time.Second),
+		Config: config.Config{
+			BitcoinRPC: config.BitcoinRPCConfig{Network: chaincfg.MainNetParams.Name},
+			Signing:    config.SigningConfig{ChangeAddress: changeAddress},
+			FeeAPI:     config.FeeAPIConfig{FixedFeeRateSatVB: 1},
+			Tx:         config.TxConfig{SendChangeMinValue: 546},
+			Runtime:    config.RuntimeConfig{LocalUTXOOpenAPIRefill: true, DisableBroadcast: true},
+		},
+		KeyMaterial: keyMaterial,
+	}
+
+	messageID, payload, err := engine.BuildProveMessage(ctx, 100, "100:1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	if err != nil {
+		t.Fatalf("BuildProveMessage() error = %v", err)
+	}
+	signed, err := engine.BuildAndSign(ctx, messageID, payload)
+	if err != nil {
+		t.Fatalf("BuildAndSign() error = %v", err)
+	}
+	if signed == "" {
+		t.Fatal("signed tx is empty")
+	}
+	if requestCount != 1 {
+		t.Fatalf("request count = %d, want 1", requestCount)
+	}
+
+	available, err := s.ListAvailableUTXOs(ctx)
+	if err != nil {
+		t.Fatalf("ListAvailableUTXOs() error = %v", err)
+	}
+	if len(available) != 0 {
+		t.Fatalf("available utxos = %d, want 0 after inputs reserved", len(available))
+	}
+}
+
 func TestBroadcastSignedUsesUnisatLocalPushTx(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "unisat-push.db")
 	s, err := store.Open(dbPath)
