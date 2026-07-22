@@ -138,18 +138,78 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) SeedInitialUTXOs(ctx context.Context, utxos []config.InitialUTXO) error {
-	now := time.Now().UTC().Format(time.RFC3339)
 	for _, utxo := range utxos {
-		_, err := s.DB.ExecContext(ctx, `
-			INSERT INTO utxos (
-				txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
-				confirm_height, last_seen_height, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-			ON CONFLICT(txid, vout) DO NOTHING
-		`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, model.UTXOStatusAvailable, model.UTXOSourceConfig, now, now)
-		if err != nil {
+		if err := s.InsertAvailableUTXO(ctx, model.UTXO{
+			TxID:         utxo.TxID,
+			Vout:         utxo.Vout,
+			AmountSat:    utxo.AmountSat,
+			Address:      utxo.Address,
+			ScriptPubKey: utxo.ScriptPubKey,
+			AddressType:  utxo.AddressType,
+			Status:       model.UTXOStatusAvailable,
+			Source:       model.UTXOSourceConfig,
+		}); err != nil {
 			return fmt.Errorf("seed utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
 		}
+	}
+	return nil
+}
+
+func (s *Store) InsertAvailableUTXO(ctx context.Context, utxo model.UTXO) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := utxo.Status
+	if status == "" {
+		status = model.UTXOStatusAvailable
+	}
+	source := utxo.Source
+	if source == "" {
+		source = model.UTXOSourceConfig
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO utxos (
+			txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
+			confirm_height, last_seen_height, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(txid, vout) DO NOTHING
+	`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, status, source, utxo.ConfirmHeight, now, now)
+	if err != nil {
+		return fmt.Errorf("insert available utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
+	}
+	return nil
+}
+
+func (s *Store) UpsertAvailableUTXO(ctx context.Context, utxo model.UTXO) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := utxo.Status
+	if status == "" {
+		status = model.UTXOStatusAvailable
+	}
+	source := utxo.Source
+	if source == "" {
+		source = model.UTXOSourceConfig
+	}
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO utxos (
+			txid, vout, amount_sat, address, script_pub_key, address_type, status, source,
+			confirm_height, last_seen_height, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(txid, vout) DO UPDATE SET
+			amount_sat = excluded.amount_sat,
+			address = excluded.address,
+			script_pub_key = excluded.script_pub_key,
+			address_type = excluded.address_type,
+			status = excluded.status,
+			source = excluded.source,
+			reserved_by_message_id = NULL,
+			reserved_at = NULL,
+			spent_by_txid = NULL,
+			confirm_height = excluded.confirm_height,
+			last_seen_height = excluded.last_seen_height,
+			updated_at = excluded.updated_at
+		WHERE utxos.status <> ?
+	`, utxo.TxID, utxo.Vout, utxo.AmountSat, utxo.Address, utxo.ScriptPubKey, utxo.AddressType, status, source, utxo.ConfirmHeight, now, now, model.UTXOStatusReserved)
+	if err != nil {
+		return fmt.Errorf("upsert available utxo %s:%d: %w", utxo.TxID, utxo.Vout, err)
 	}
 	return nil
 }
@@ -241,6 +301,65 @@ func (s *Store) ReleaseReservedUTXOs(ctx context.Context, messageID int64) error
 	`, model.UTXOStatusAvailable, time.Now().UTC().Format(time.RFC3339), messageID, model.UTXOStatusReserved)
 	if err != nil {
 		return fmt.Errorf("release reserved utxos: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) MarkReservedUTXOsSuspect(ctx context.Context, messageID int64) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE utxos
+		SET status = ?, reserved_by_message_id = NULL, reserved_at = NULL, updated_at = ?
+		WHERE reserved_by_message_id = ? AND status = ?
+	`, model.UTXOStatusSuspect, time.Now().UTC().Format(time.RFC3339), messageID, model.UTXOStatusReserved)
+	if err != nil {
+		return fmt.Errorf("mark reserved utxos suspect: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ListSuspectUTXOs(ctx context.Context) ([]UTXORecord, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT txid, vout, amount_sat, address, script_pub_key, address_type, status, source, spent_by_txid, confirm_height, created_at, updated_at
+		FROM utxos WHERE status = ? ORDER BY updated_at ASC, txid ASC, vout ASC
+	`, model.UTXOStatusSuspect)
+	if err != nil {
+		return nil, fmt.Errorf("query suspect utxos: %w", err)
+	}
+	defer rows.Close()
+
+	var result []UTXORecord
+	for rows.Next() {
+		var item UTXORecord
+		var spentByTxID sql.NullString
+		if err := rows.Scan(&item.TxID, &item.Vout, &item.AmountSat, &item.Address, &item.ScriptPubKey, &item.AddressType, &item.Status, &item.Source, &spentByTxID, &item.ConfirmHeight, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan suspect utxo: %w", err)
+		}
+		if spentByTxID.Valid {
+			item.SpentByTxID = spentByTxID.String
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) MarkUTXOAvailable(ctx context.Context, txid string, vout uint32, confirmHeight uint64) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE utxos SET status = ?, confirm_height = ?, reserved_by_message_id = NULL, reserved_at = NULL, updated_at = ?
+		WHERE txid = ? AND vout = ?
+	`, model.UTXOStatusAvailable, confirmHeight, time.Now().UTC().Format(time.RFC3339), txid, vout)
+	if err != nil {
+		return fmt.Errorf("mark utxo available %s:%d: %w", txid, vout, err)
+	}
+	return nil
+}
+
+func (s *Store) MarkUTXOInvalid(ctx context.Context, txid string, vout uint32) error {
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE utxos SET status = ?, reserved_by_message_id = NULL, reserved_at = NULL, updated_at = ?
+		WHERE txid = ? AND vout = ?
+	`, model.UTXOStatusInvalid, time.Now().UTC().Format(time.RFC3339), txid, vout)
+	if err != nil {
+		return fmt.Errorf("mark utxo invalid %s:%d: %w", txid, vout, err)
 	}
 	return nil
 }
@@ -337,6 +456,12 @@ type BroadcastAttemptRecord struct {
 	Phase        string
 	AttemptedAt  string
 	ErrorMessage string
+}
+
+type UTXORecord struct {
+	model.UTXO
+	CreatedAt string
+	UpdatedAt string
 }
 
 func (s *Store) ListMessagesAwaitingReveal(ctx context.Context) ([]MessageRecord, error) {

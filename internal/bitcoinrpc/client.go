@@ -39,6 +39,18 @@ type rpcResponse[T any] struct {
 	} `json:"error"`
 }
 
+type TxOut struct {
+	BestBlock     string  `json:"bestblock"`
+	Confirmations int64   `json:"confirmations"`
+	Value         float64 `json:"value"`
+	ScriptPubKey  struct {
+		Hex     string `json:"hex"`
+		Address string `json:"address"`
+		Type    string `json:"type"`
+	} `json:"scriptPubKey"`
+	Coinbase bool `json:"coinbase"`
+}
+
 func (c *Client) GetBlockCount(ctx context.Context) (uint64, error) {
 	var result uint64
 	if err := c.call(ctx, "getblockcount", []any{}, &result); err != nil {
@@ -59,6 +71,14 @@ func (c *Client) SendRawTransaction(ctx context.Context, rawTx string) (string, 
 	var result string
 	if err := c.call(ctx, "sendrawtransaction", []any{rawTx, 0.1, 1.0}, &result); err != nil {
 		return "", err
+	}
+	return result, nil
+}
+
+func (c *Client) GetTxOut(ctx context.Context, txid string, vout uint32, includeMempool bool) (*TxOut, error) {
+	var result *TxOut
+	if err := c.call(ctx, "gettxout", []any{txid, vout, includeMempool}, &result); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

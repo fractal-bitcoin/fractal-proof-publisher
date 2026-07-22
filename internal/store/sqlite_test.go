@@ -38,6 +38,96 @@ func TestSeedInitialUTXOs(t *testing.T) {
 	}
 }
 
+func TestUpsertAvailableUTXORestoresExistingNonAvailable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upsert-available.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer s.DB.Close()
+
+	ctx := context.Background()
+	utxo := model.UTXO{
+		TxID:         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		Vout:         0,
+		AmountSat:    1000,
+		Address:      "addr1",
+		ScriptPubKey: "0014abcd",
+		AddressType:  "p2wpkh",
+		Status:       model.UTXOStatusSuspect,
+		Source:       model.UTXOSourceConfig,
+	}
+	if err := s.InsertAvailableUTXO(ctx, utxo); err != nil {
+		t.Fatalf("InsertAvailableUTXO() error = %v", err)
+	}
+	utxo.Status = model.UTXOStatusAvailable
+	utxo.AmountSat = 2000
+	if err := s.UpsertAvailableUTXO(ctx, utxo); err != nil {
+		t.Fatalf("UpsertAvailableUTXO() error = %v", err)
+	}
+	available, err := s.ListAvailableUTXOs(ctx)
+	if err != nil {
+		t.Fatalf("ListAvailableUTXOs() error = %v", err)
+	}
+	if len(available) != 1 {
+		t.Fatalf("available utxos = %d, want 1", len(available))
+	}
+	if available[0].AmountSat != 2000 {
+		t.Fatalf("amount_sat = %d, want 2000", available[0].AmountSat)
+	}
+}
+
+func TestUpsertAvailableUTXODoesNotReplaceReserved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upsert-reserved.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer s.DB.Close()
+
+	ctx := context.Background()
+	messageID, err := s.CreateMessage(ctx, "register", "payload", nil, "")
+	if err != nil {
+		t.Fatalf("CreateMessage() error = %v", err)
+	}
+	utxo := model.UTXO{
+		TxID:         "11112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		Vout:         0,
+		AmountSat:    1000,
+		Address:      "addr1",
+		ScriptPubKey: "0014abcd",
+		AddressType:  "p2wpkh",
+		Status:       model.UTXOStatusAvailable,
+		Source:       model.UTXOSourceConfig,
+	}
+	if err := s.InsertAvailableUTXO(ctx, utxo); err != nil {
+		t.Fatalf("InsertAvailableUTXO() error = %v", err)
+	}
+	if err := s.ReserveUTXOs(ctx, messageID, []model.UTXO{{TxID: utxo.TxID, Vout: utxo.Vout}}); err != nil {
+		t.Fatalf("ReserveUTXOs() error = %v", err)
+	}
+	utxo.AmountSat = 2000
+	if err := s.UpsertAvailableUTXO(ctx, utxo); err != nil {
+		t.Fatalf("UpsertAvailableUTXO() error = %v", err)
+	}
+
+	var status string
+	var reservedBy int64
+	var amountSat uint64
+	if err := s.DB.QueryRowContext(ctx, `SELECT status, reserved_by_message_id, amount_sat FROM utxos WHERE txid = ? AND vout = ?`, utxo.TxID, utxo.Vout).Scan(&status, &reservedBy, &amountSat); err != nil {
+		t.Fatalf("query utxo: %v", err)
+	}
+	if status != string(model.UTXOStatusReserved) {
+		t.Fatalf("status = %q, want %q", status, model.UTXOStatusReserved)
+	}
+	if reservedBy != messageID {
+		t.Fatalf("reserved_by_message_id = %d, want %d", reservedBy, messageID)
+	}
+	if amountSat != 1000 {
+		t.Fatalf("amount_sat = %d, want 1000", amountSat)
+	}
+}
+
 func TestGetLatestMessageByType(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "latest-message.db")
 	s, err := Open(path)

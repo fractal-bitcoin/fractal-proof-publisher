@@ -125,6 +125,21 @@ func (e *Engine) BuildAndSign(ctx context.Context, messageID int64, payload stri
 	} else {
 		funding, err = txbuilder.PlanFunding(available, feeRate, minimumCommitOutputValue+revealFeeValue, sendChangeMinValue)
 	}
+	if err != nil && e.shouldRefillLocalUTXOOnFundingError(err) {
+		refilled, refillErr := e.refillLocalUTXOFromOpenAPI(ctx)
+		if refillErr != nil {
+			return "", refillErr
+		}
+		available = filterSpendableUTXOs(refilled)
+		if len(available) == 0 {
+			return "", err
+		}
+		if len(revealOpReturn) > 0 {
+			funding, err = txbuilder.PlanFundingWithoutCommitChange(available, feeRate, minimumCommitOutputValue+revealFeeValue)
+		} else {
+			funding, err = txbuilder.PlanFunding(available, feeRate, minimumCommitOutputValue+revealFeeValue, sendChangeMinValue)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -266,7 +281,14 @@ func (e *Engine) insertBroadcastChangeUTXO(ctx context.Context, messageID int64,
 
 func (e *Engine) listAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	if !e.isUnisatOpenAPIMode() {
-		return e.Store.ListAvailableUTXOs(ctx)
+		utxos, err := e.Store.ListAvailableUTXOs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(utxos) > 0 || !e.Config.Runtime.LocalUTXOOpenAPIRefill {
+			return utxos, nil
+		}
+		return e.refillLocalUTXOFromOpenAPI(ctx)
 	}
 	if e.UnisatOpenAPI == nil {
 		return nil, fmt.Errorf("unisat open api client is not configured")
@@ -277,6 +299,35 @@ func (e *Engine) listAvailableUTXOs(ctx context.Context) ([]model.UTXO, error) {
 	}
 	e.pruneUsedOpenAPIUTXOs(utxos)
 	return e.filterUsedOpenAPIUTXOs(utxos), nil
+}
+
+func (e *Engine) shouldRefillLocalUTXOOnFundingError(err error) bool {
+	if err == nil || e.isUnisatOpenAPIMode() || !e.Config.Runtime.LocalUTXOOpenAPIRefill {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "insufficient funds")
+}
+
+func (e *Engine) refillLocalUTXOFromOpenAPI(ctx context.Context) ([]model.UTXO, error) {
+	if e.UnisatOpenAPI == nil {
+		return nil, fmt.Errorf("unisat open api client is not configured")
+	}
+	utxos, err := e.UnisatOpenAPI.AvailableUTXOs(ctx, e.Config.Signing.ChangeAddress)
+	if err != nil {
+		return nil, err
+	}
+	utxos = filterSpendableUTXOs(utxos)
+	if len(utxos) == 0 {
+		return nil, nil
+	}
+	utxo := utxos[0]
+	utxo.Status = model.UTXOStatusAvailable
+	utxo.Source = model.UTXOSourceConfig
+	if err := e.Store.UpsertAvailableUTXO(ctx, utxo); err != nil {
+		return nil, err
+	}
+	e.Logf("local_utxo_open_api_refill txid=%s vout=%d amount_sat=%d", utxo.TxID, utxo.Vout, utxo.AmountSat)
+	return e.Store.ListAvailableUTXOs(ctx)
 }
 
 func (e *Engine) filterUsedOpenAPIUTXOs(utxos []model.UTXO) []model.UTXO {
@@ -519,6 +570,23 @@ func unisatAddressType(scriptType, scriptPk string, codeType int) string {
 	}
 }
 
+func (e *Engine) waitForTxOut(ctx context.Context, txHex, phase string) (string, bool, error) {
+	txid, vout, ok, err := firstSpendableOutputIndex(txHex)
+	if err != nil || !ok || e.RPC == nil {
+		return "", false, nil
+	}
+	txOut, err := e.RPC.GetTxOut(ctx, txid, vout, true)
+	if err != nil {
+		return "", false, fmt.Errorf("confirm %s txout %s:%d: %w", phase, txid, vout, err)
+	}
+	if txOut == nil {
+		e.Logf("%s_broadcast_wait_txout txid=%s vout=%d", phase, txid, vout)
+		return txid, false, nil
+	}
+	e.Logf("%s_broadcast_txout_found txid=%s vout=%d confirmations=%d", phase, txid, vout, txOut.Confirmations)
+	return txid, true, nil
+}
+
 func (e *Engine) BroadcastSigned(ctx context.Context, messageID int64, signedHex string) (string, error) {
 	e.Logf("commit_broadcast_start message_id=%d disable_broadcast=%t", messageID, e.Config.Runtime.DisableBroadcast)
 	if e.Config.Runtime.DisableBroadcast {
@@ -556,6 +624,16 @@ func (e *Engine) BroadcastSigned(ctx context.Context, messageID int64, signedHex
 				e.Logf("commit_broadcast_duplicate_txid_failed message_id=%d err=%v original_err=%v", messageID, txidErr, err)
 				return "", err
 			}
+			confirmedTxID, confirmed, confirmErr := e.waitForTxOut(ctx, signedHex, "commit")
+			if confirmErr != nil {
+				return "", confirmErr
+			}
+			if confirmedTxID != "" {
+				txid = confirmedTxID
+			}
+			if !confirmed && confirmedTxID != "" {
+				return "", nil
+			}
 			if markErr := e.Store.MarkMessageBroadcasted(ctx, messageID, txid); markErr != nil {
 				return "", markErr
 			}
@@ -569,6 +647,16 @@ func (e *Engine) BroadcastSigned(ctx context.Context, messageID int64, signedHex
 		}
 		e.Logf("commit_broadcast_failed message_id=%d err=%v", messageID, err)
 		return "", err
+	}
+	confirmedTxID, confirmed, confirmErr := e.waitForTxOut(ctx, signedHex, "commit")
+	if confirmErr != nil {
+		return "", confirmErr
+	}
+	if confirmedTxID != "" {
+		txid = confirmedTxID
+	}
+	if !confirmed && confirmedTxID != "" {
+		return "", nil
 	}
 	if err := e.Store.MarkMessageBroadcasted(ctx, messageID, txid); err != nil {
 		return "", err
@@ -623,6 +711,16 @@ func (e *Engine) BroadcastReveal(ctx context.Context, parentMessageID int64) (st
 				e.LogMessagef(message, "reveal_broadcast_duplicate_txid_failed err=%v original_err=%v", txidErr, err)
 				return "", err
 			}
+			confirmedTxID, confirmed, confirmErr := e.waitForTxOut(ctx, message.RevealRawTxHex, "reveal")
+			if confirmErr != nil {
+				return "", confirmErr
+			}
+			if confirmedTxID != "" {
+				txid = confirmedTxID
+			}
+			if !confirmed && confirmedTxID != "" {
+				return "", nil
+			}
 			if markErr := e.Store.MarkRevealBroadcasted(ctx, message.ID, txid); markErr != nil {
 				return "", markErr
 			}
@@ -631,6 +729,16 @@ func (e *Engine) BroadcastReveal(ctx context.Context, parentMessageID int64) (st
 		}
 		e.LogMessagef(message, "reveal_broadcast_failed err=%v", err)
 		return "", err
+	}
+	confirmedTxID, confirmed, confirmErr := e.waitForTxOut(ctx, message.RevealRawTxHex, "reveal")
+	if confirmErr != nil {
+		return "", confirmErr
+	}
+	if confirmedTxID != "" {
+		txid = confirmedTxID
+	}
+	if !confirmed && confirmedTxID != "" {
+		return "", nil
 	}
 	if err := e.Store.MarkRevealBroadcasted(ctx, message.ID, txid); err != nil {
 		return "", err

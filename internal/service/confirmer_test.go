@@ -792,6 +792,68 @@ func TestConfirmOnceRollsBackToCommitSignedWhenRevealBroadcastInputsMissingInUni
 	}
 }
 
+func TestRefreshSuspectUTXOsRestoresAvailableAndInvalidatesExpired(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "suspect-utxos.db")
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer s.DB.Close()
+
+	ctx := context.Background()
+	availableTxID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	expiredTxID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	for _, txid := range []string{availableTxID, expiredTxID} {
+		if err := s.InsertAvailableUTXO(ctx, model.UTXO{TxID: txid, Vout: 0, AmountSat: 1000, Address: "addr", ScriptPubKey: "0014", AddressType: "p2wpkh", Status: model.UTXOStatusSuspect, Source: model.UTXOSourceConfig}); err != nil {
+			t.Fatalf("InsertAvailableUTXO() error = %v", err)
+		}
+	}
+	oldTime := time.Now().UTC().Add(-31 * time.Minute).Format(time.RFC3339)
+	if _, err := s.DB.ExecContext(ctx, `UPDATE utxos SET updated_at = ? WHERE txid = ?`, oldTime, expiredTxID); err != nil {
+		t.Fatalf("age suspect utxo: %v", err)
+	}
+
+	rpcServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Method != "gettxout" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Params[0] == availableTxID {
+			_, _ = w.Write([]byte(`{"result":{"confirmations":1,"value":0.00001000,"scriptPubKey":{"hex":"0014","address":"addr","type":"witness_v0_keyhash"},"coinbase":false},"error":null}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"result":null,"error":null}`))
+	}))
+	defer rpcServer.Close()
+
+	engine := Engine{Store: s, RPC: bitcoinrpc.New(rpcServer.URL, "", "")}
+	if err := engine.RefreshSuspectUTXOs(ctx); err != nil {
+		t.Fatalf("RefreshSuspectUTXOs() error = %v", err)
+	}
+
+	var availableStatus, expiredStatus string
+	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM utxos WHERE txid = ?`, availableTxID).Scan(&availableStatus); err != nil {
+		t.Fatalf("query available status: %v", err)
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM utxos WHERE txid = ?`, expiredTxID).Scan(&expiredStatus); err != nil {
+		t.Fatalf("query expired status: %v", err)
+	}
+	if availableStatus != string(model.UTXOStatusAvailable) {
+		t.Fatalf("available status = %q, want %q", availableStatus, model.UTXOStatusAvailable)
+	}
+	if expiredStatus != string(model.UTXOStatusInvalid) {
+		t.Fatalf("expired status = %q, want %q", expiredStatus, model.UTXOStatusInvalid)
+	}
+}
+
 func TestConfirmOnceRebuildsWhenCommitBroadcastInputsMissing(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "commit-rebuild.db")
 	s, err := store.Open(dbPath)
@@ -808,6 +870,13 @@ func TestConfirmOnceRebuildsWhenCommitBroadcastInputsMissing(t *testing.T) {
 	}
 	if err := s.MarkMessageSignedWithReveal(ctx, messageID, "commit-hex", "reveal-hex", "revealtxid"); err != nil {
 		t.Fatalf("MarkMessageSignedWithReveal() error = %v", err)
+	}
+	reservedTxID := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	if err := s.InsertAvailableUTXO(ctx, model.UTXO{TxID: reservedTxID, Vout: 0, AmountSat: 1000, Address: "addr", ScriptPubKey: "0014", AddressType: "p2wpkh"}); err != nil {
+		t.Fatalf("InsertAvailableUTXO() error = %v", err)
+	}
+	if err := s.ReserveUTXOs(ctx, messageID, []model.UTXO{{TxID: reservedTxID, Vout: 0}}); err != nil {
+		t.Fatalf("ReserveUTXOs() error = %v", err)
 	}
 
 	var commitPushCount int
@@ -853,6 +922,13 @@ func TestConfirmOnceRebuildsWhenCommitBroadcastInputsMissing(t *testing.T) {
 	}
 	if message.RevealRawTxHex != "" {
 		t.Fatalf("message reveal raw tx after rebuild = %q, want empty", message.RevealRawTxHex)
+	}
+	var utxoStatus string
+	if err := s.DB.QueryRowContext(ctx, `SELECT status FROM utxos WHERE txid = ? AND vout = ?`, reservedTxID, 0).Scan(&utxoStatus); err != nil {
+		t.Fatalf("query reserved utxo status: %v", err)
+	}
+	if utxoStatus != string(model.UTXOStatusSuspect) {
+		t.Fatalf("reserved utxo status = %q, want %q", utxoStatus, model.UTXOStatusSuspect)
 	}
 }
 
